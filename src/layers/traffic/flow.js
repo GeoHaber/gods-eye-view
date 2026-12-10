@@ -9,6 +9,7 @@ import {
 } from '../../render/rendererOf.js';
 import {
   floorReaderOf,
+  reconcileRoadSeamHeights,
   roadHeightStations,
   viewerRoadSurface,
 } from './surface.js';
@@ -566,6 +567,32 @@ export function createFlow({ state: layerState, services, parts, source }) {
         options,
       );
       paint();
+    }
+    // Cross-batch bridge seam reconciliation for incremental/cached passes
+    // (never mixes stale pre-refinement roads when `refining === true`, and
+    // never re-introduces dropped preview roads on a `replace = true` full pass).
+    if (!refining && current() && ready.length) {
+      const readyKeys = new Set(ready.map((r) => r.key));
+      const pool = [...ready];
+      if (preview) {
+        for (const prev of preparedRoads.values()) {
+          if (prev.surfaceReady && !readyKeys.has(prev.key)) pool.push(prev);
+        }
+      }
+      if (pool.length > 1) {
+        const lifted = reconcileRoadSeamHeights(
+          pool,
+          services.ground,
+          layerState._viewer,
+        );
+        for (const road of lifted) {
+          preparedRoads.set(road.key, road);
+          if (preview && !readyKeys.has(road.key)) {
+            readyKeys.add(road.key);
+            ready.push(road);
+          }
+        }
+      }
     }
     paint(true);
     if (current()) layerState._surfacePending = prepared.pending.length;
