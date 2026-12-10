@@ -42,6 +42,14 @@ export const ENABLE_DISSOLVE_MS = 380;
 /** Duration of the smooth `1 -> 0` opacity retirement dissolve before Smart Layers disables a layer. */
 export const RETIRE_DISSOLVE_MS = 240;
 
+/**
+ * Stagger delay (ms) between consecutive concurrent light/warm layer enables
+ * in the same settle batch so multi-layer zoom-down transitions spread across
+ * frames instead of piling onto one frame while 3D Tiles stream. Wave 0 runs
+ * immediately (0 ms).
+ */
+export const ENABLE_WAVE_STAGGER_MS = 90;
+
 /** Draw-port set & `rasterShell` field id prefixes owned by each Smart Layer. */
 const LAYER_DRAW_PREFIXES = Object.freeze({
   'local-firms': ['firms:'],
@@ -157,6 +165,7 @@ export function createSmartLayersController({
   // Queued or loading Smart Layers enables, per-disable records
   // (including Undo and probe retirements), and recently aborted enables.
   const inFlightSmartEnables = new Map();
+  const pendingWaveCancels = new Set();
   const inFlightDisables = new Set();
   const pendingClearRetryIds = new Set();
   const abortedEnableIds = new Set();
@@ -692,9 +701,17 @@ export function createSmartLayersController({
     return activeAbort.signal;
   };
 
+  const clearWaveTimers = () => {
+    if (pendingWaveCancels.size === 0) return;
+    for (const cancel of [...pendingWaveCancels]) {
+      cancel();
+    }
+  };
+
   const cancelEnable = (id) => {
     const enable = inFlightSmartEnables.get(id);
     if (!enable) return;
+    enable.cancelWave?.();
     inFlightSmartEnables.delete(id);
     if (pendingHydrationEpochs.get(id) === enable.hydrationToken) {
       pendingHydrationEpochs.delete(id);
@@ -719,6 +736,7 @@ export function createSmartLayersController({
   };
 
   const abortRun = () => {
+    clearWaveTimers();
     if (activeAbort) {
       try {
         activeAbort.abort('smart-layers-cancelled');
@@ -1723,6 +1741,13 @@ export function createSmartLayersController({
       const enablePromises = [];
       let initialFlushDone = false;
       let flushTimer = null;
+      const clearFlushTimer = () => {
+        if (flushTimer != null) {
+          timers.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        pendingWaveCancels.delete(clearFlushTimer);
+      };
 
       const announceChanges = (enabledIds, retiredIds, late = false) => {
         if (
@@ -1787,10 +1812,7 @@ export function createSmartLayersController({
       const flushAnnouncement = () => {
         if (initialFlushDone) return;
         initialFlushDone = true;
-        if (flushTimer != null) {
-          timers.clearTimeout(flushTimer);
-          flushTimer = null;
-        }
+        clearFlushTimer();
         announceChanges(readyEnableIds, retired);
       };
 
@@ -1811,6 +1833,7 @@ export function createSmartLayersController({
           heavyCold: !hydratedIds.has(id) && costMbOf(id) > LIGHT_FLOOR_MB,
           run: null,
           promise: null,
+          cancelWave: null,
         };
         autoActiveIds.add(id);
         abortedEnableIds.delete(id);
@@ -1819,6 +1842,9 @@ export function createSmartLayersController({
         enables.push([id, enable]);
         emitChange();
       }
+
+      let lightWaveIndex = 0;
+      let maxLightWaveDelayMs = 0;
 
       for (const [id, enable] of enables) {
         enable.run = run;
@@ -1865,13 +1891,55 @@ export function createSmartLayersController({
           const chained = run.heavyColdChain.then(runEnable);
           run.heavyColdChain = chained.catch(() => {});
           enablePromises.push(chained);
-        } else {
+        } else if (enable.promise) {
+          // Already started in a prior run; attach immediately without consuming a wave slot.
           enablePromises.push(runEnable());
+        } else {
+          const waveIndex = lightWaveIndex++;
+          const delayMs = waveIndex * ENABLE_WAVE_STAGGER_MS;
+          if (delayMs <= 0) {
+            enablePromises.push(runEnable());
+          } else {
+            maxLightWaveDelayMs = Math.max(maxLightWaveDelayMs, delayMs);
+            enablePromises.push(
+              new Promise((resolve) => {
+                let settled = false;
+                let timerId = null;
+                const cleanup = () => {
+                  if (timerId != null) {
+                    timers.clearTimeout(timerId);
+                    timerId = null;
+                  }
+                  pendingWaveCancels.delete(cancel);
+                  if (enable.cancelWave === cancel) {
+                    enable.cancelWave = null;
+                  }
+                };
+                const cancel = () => {
+                  if (settled) return;
+                  settled = true;
+                  cleanup();
+                  resolve();
+                };
+                enable.cancelWave?.();
+                enable.cancelWave = cancel;
+                pendingWaveCancels.add(cancel);
+                timerId = timers.setTimeout(() => {
+                  if (settled) return;
+                  settled = true;
+                  timerId = null;
+                  cleanup();
+                  Promise.resolve(runEnable()).then(resolve, resolve);
+                }, delayMs);
+              }),
+            );
+          }
         }
       }
 
       if (enablePromises.length > 0 || retired.length > 0) {
-        flushTimer = timers.setTimeout(flushAnnouncement, 0);
+        pendingWaveCancels.add(clearFlushTimer);
+        flushTimer = timers.setTimeout(flushAnnouncement, maxLightWaveDelayMs);
       }
 
       // Stage 1 retirements and enable registrations are complete; release any
@@ -1965,10 +2033,7 @@ export function createSmartLayersController({
         !smartEnabled ||
         signal.aborted
       ) {
-        if (flushTimer != null) {
-          timers.clearTimeout(flushTimer);
-          flushTimer = null;
-        }
+        clearFlushTimer();
         return;
       }
 
@@ -3319,6 +3384,7 @@ export function createSmartLayersController({
       }
       // Fallback if a minimal manager stub did not fire subscribeVisibilityRequests.
       if (autoActiveIds.has(layerId)) {
+        cancelEnable(layerId);
         autoActiveIds.delete(layerId);
         startupOwnedIds.delete(layerId);
         sessionLockedOff.delete(layerId);
